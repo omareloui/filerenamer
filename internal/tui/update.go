@@ -277,7 +277,8 @@ func (m Model) updateCreator(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.mode = ModePrefix
 		m.creatorInput.Blur()
-		return m, nil
+		m.prefixSearchInput.Focus()
+		return m, textinput.Blink
 
 	case "enter", "tab":
 		m.creatorInput.Blur()
@@ -375,7 +376,8 @@ func (m Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "e":
 		m.mode = ModePrefix
-		return m, nil
+		m.prefixSearchInput.Focus()
+		return m, textinput.Blink
 	}
 
 	return m, nil
