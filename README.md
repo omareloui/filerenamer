@@ -1,6 +1,6 @@
 # filerenamer
 
-A TUI file renamer with Yazi-inspired navigation, metadata parsing, and Kitty image preview.
+A TUI file renamer with Yazi-inspired navigation, metadata parsing, and image preview via Überzug++.
 
 Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) + [Lip Gloss](https://github.com/charmbracelet/lipgloss).
 
@@ -11,9 +11,10 @@ Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) + [Lip Gloss
 - **Structured rename workflow**: prefix → creator → title → year → resolution → confirm
 - **Metadata parser**: auto-extracts resolution, year, source type from filenames
 - **Prefix presets**: select from a configurable list or enter custom
-- **Video thumbnails**: extracts frames via `ffmpeg`, displays in Kitty terminal
+- **Image preview via Überzug++**: works inside Zellij, tmux, and plain terminals
+- **Video thumbnails**: extracts frames via `ffmpeg`, displays via Überzug++
 - **Undo**: revert the last rename with `u`
-- **Batch selection**: `space` to mark files for future batch operations
+- **Batch selection**: `space` to mark files
 
 ## Rename Format
 
@@ -32,31 +33,50 @@ Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) + [Lip Gloss
 ## Install
 
 ```bash
-# Clone and build
 git clone <repo>
 cd filerenamer
 go mod tidy
 go build -o filerenamer .
-
-# Or install directly
-go install .
 ```
 
 ### Dependencies
 
 - **Go 1.22+**
+- **[Überzug++](https://github.com/jstkdng/ueberzugpp)** (optional, for image/video preview)
 - **ffmpeg / ffprobe** (optional, for video thumbnails and metadata)
-- **Kitty terminal** (optional, for image preview — other terminals will work but without thumbnails)
+
+#### NixOS
+
+```nix
+# In your packages or home.packages:
+ueberzugpp
+ffmpeg
+```
+
+#### Arch
+
+```bash
+paru -S ueberzugpp ffmpeg
+```
+
+The TUI gracefully degrades to text-only preview if `ueberzugpp` or `ffmpeg` aren't installed.
 
 ## Usage
 
 ```bash
-# Open current directory
-./filerenamer
-
-# Open specific directory
-./filerenamer /path/to/videos
+./filerenamer              # current directory
+./filerenamer /path/to/dir # specific directory
 ```
+
+## How Image Preview Works
+
+Unlike the Kitty graphics protocol (which breaks in terminal multiplexers like Zellij and tmux), this uses **Überzug++** which runs as a separate layer process. It draws images as window overlays on top of your terminal at specific cell coordinates, so the TUI text rendering stays clean and unaffected.
+
+The flow:
+1. On cursor move, if the file is a video → `ffmpeg` extracts a thumbnail async
+2. The thumbnail path (or image path directly) is sent to the `ueberzugpp layer` subprocess via JSON on stdin
+3. Überzug++ draws the image overlay at the computed right-panel coordinates
+4. On cursor change or mode switch, a remove command clears the old image
 
 ## Keybindings
 
@@ -73,7 +93,7 @@ go install .
 | `Ctrl+u` / `PgUp` | Half page up |
 | `Ctrl+d` / `PgDn` | Half page down |
 | `r` | Rename current file |
-| `Space` | Toggle selection (batch) |
+| `Space` | Toggle selection |
 | `u` / `Ctrl+z` | Undo last rename |
 | `R` | Refresh file list |
 | `q` / `Ctrl+c` | Quit |
@@ -82,11 +102,11 @@ go install .
 
 | Key | Action |
 |---|---|
-| `j/k` | Navigate prefixes |
-| `Enter` | Select prefix |
-| `n` | No prefix (skip) |
-| `c` | Enter custom prefix |
-| `Esc` | Cancel |
+| Type | Fuzzy-filter the prefix list |
+| `↑/↓` | Navigate filtered results |
+| `Enter` | Select highlighted prefix (or use typed text as custom) |
+| `Tab` | Skip prefix |
+| `Esc` | Clear search / cancel |
 
 ### Rename Form
 
@@ -127,17 +147,17 @@ Custom prefixes entered during rename are automatically saved to the config.
 
 ```
 filerenamer/
-├── main.go                     # Entry point
+├── main.go                     # Entry point, cleanup on exit
 ├── internal/
 │   ├── config/config.go        # Prefix presets, JSON config
 │   ├── parser/
 │   │   ├── parser.go           # Filename metadata extraction
 │   │   └── parser_test.go      # Parser tests
-│   ├── preview/preview.go      # ffmpeg thumbnails, Kitty protocol, file info
+│   ├── preview/preview.go      # Überzug++ layer, ffmpeg thumbnails, file info
 │   └── tui/
-│       ├── model.go            # Bubble Tea model, styles, state
+│       ├── model.go            # Bubble Tea model, styles, state, überzug coords
 │       ├── update.go           # Input handling, state transitions
-│       └── view.go             # Rendering (browse, prefix, form, confirm)
+│       └── view.go             # Pure text rendering (no escape sequences)
 ├── go.mod
 ├── Makefile
 └── README.md

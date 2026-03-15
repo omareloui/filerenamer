@@ -19,15 +19,13 @@ import (
 type Mode int
 
 const (
-	ModeBrowse    Mode = iota // browsing files
-	ModePrefix                // selecting prefix from list
-	ModeCreator               // entering creator name
-	ModeTitle                 // editing title
-	ModeYear                  // editing year
-	ModeResolution            // editing resolution
-	ModeConfirm               // confirming rename
-	ModeCustomPrefix          // entering a custom prefix
-	ModeBatch                 // batch mode: apply same prefix/creator to selected files
+	ModeBrowse     Mode = iota // browsing files
+	ModePrefix                 // selecting prefix with fuzzy search
+	ModeCreator                // entering creator name
+	ModeTitle                  // editing title
+	ModeYear                   // editing year
+	ModeResolution             // editing resolution
+	ModeConfirm                // confirming rename
 )
 
 // FileEntry represents a file in the listing
@@ -43,30 +41,31 @@ type FileEntry struct {
 // Model is the main bubbletea model
 type Model struct {
 	// State
-	mode      Mode
-	dir       string
-	files     []FileEntry
-	cursor    int
-	scroll    int
+	mode       Mode
+	dir        string
+	files      []FileEntry
+	cursor     int
+	scroll     int
 	maxVisible int
 
 	// Config
 	cfg *config.Config
 
 	// Rename form state
-	prefixIdx     int
-	prefixScroll  int
-	creatorInput  textinput.Model
-	titleInput    textinput.Model
-	yearInput     textinput.Model
-	resInput      textinput.Model
-	customPrefixInput textinput.Model
-	selectedPrefix string
+	prefixIdx         int
+	prefixScroll      int
+	creatorInput      textinput.Model
+	titleInput        textinput.Model
+	yearInput         textinput.Model
+	resInput          textinput.Model
+	prefixSearchInput textinput.Model
+	selectedPrefix    string
 
-	// Preview cache
-	previewInfo  string
-	previewThumb string // kitty escape sequence
-	previewFile  string // which file the preview is for
+	// Preview
+	previewInfo    string
+	previewFile    string // which file the preview is for
+	previewImgPath string // path to the image being displayed (thumbnail or direct)
+	ueberzug       *preview.UeberzugLayer
 
 	// Terminal size
 	width  int
@@ -117,24 +116,38 @@ func New(dir string) Model {
 	resInput.Placeholder = "Resolution (e.g. 1080)"
 	resInput.CharLimit = 10
 
-	customPrefixInput := textinput.New()
-	customPrefixInput.Placeholder = "Custom prefix"
-	customPrefixInput.CharLimit = 50
+	prefixSearchInput := textinput.New()
+	prefixSearchInput.Placeholder = "Search or enter custom prefix..."
+	prefixSearchInput.CharLimit = 50
+
+	// Start the überzug layer subprocess (nil if not available)
+	ueberzug := preview.NewUeberzugLayer()
 
 	m := Model{
-		mode:          ModeBrowse,
-		dir:           dir,
-		cfg:           cfg,
-		creatorInput:  creatorInput,
-		titleInput:    titleInput,
-		yearInput:     yearInput,
-		resInput:      resInput,
-		customPrefixInput: customPrefixInput,
-		maxVisible:    20,
+		mode:              ModeBrowse,
+		dir:               dir,
+		cfg:               cfg,
+		creatorInput:      creatorInput,
+		titleInput:        titleInput,
+		yearInput:         yearInput,
+		resInput:          resInput,
+		prefixSearchInput: prefixSearchInput,
+		maxVisible:        20,
+		ueberzug:          ueberzug,
 	}
 
 	m.loadFiles()
 	return m
+}
+
+// Cleanup should be called when the program exits to tear down überzug
+func (m *Model) Cleanup() {
+	if m.ueberzug != nil {
+		m.ueberzug.Hide()
+		m.ueberzug.Close()
+	}
+	// Clean up temp thumbnail
+	os.Remove(filepath.Join(os.TempDir(), "filerenamer_thumb.png"))
 }
 
 func (m *Model) loadFiles() {
@@ -146,7 +159,6 @@ func (m *Model) loadFiles() {
 
 	m.files = nil
 	for _, e := range entries {
-		// Skip hidden files
 		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
@@ -199,7 +211,6 @@ func (m *Model) startRename() {
 
 	meta := f.Meta
 
-	// Pre-fill fields from parsed metadata
 	m.titleInput.SetValue(meta.CleanTitle)
 	m.yearInput.SetValue(meta.Year)
 	m.resInput.SetValue(meta.Resolution)
@@ -207,8 +218,40 @@ func (m *Model) startRename() {
 	m.selectedPrefix = ""
 	m.prefixIdx = 0
 	m.prefixScroll = 0
+	m.prefixSearchInput.SetValue("")
+	m.prefixSearchInput.Focus()
+
+	// Hide the image preview while in rename mode
+	*m = m.hideImage()
 
 	m.mode = ModePrefix
+}
+
+// filteredPrefixes returns prefixes matching the current search query.
+// If the query is empty, all prefixes are returned.
+func (m Model) filteredPrefixes() []string {
+	query := strings.ToLower(m.prefixSearchInput.Value())
+	if query == "" {
+		return m.cfg.Prefixes
+	}
+	var out []string
+	for _, p := range m.cfg.Prefixes {
+		if fuzzyMatch(query, strings.ToLower(p)) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// fuzzyMatch returns true if all characters of pattern appear in s in order.
+func fuzzyMatch(pattern, s string) bool {
+	pi := 0
+	for si := 0; si < len(s) && pi < len(pattern); si++ {
+		if pattern[pi] == s[si] {
+			pi++
+		}
+	}
+	return pi == len(pattern)
 }
 
 // executeRename performs the actual file rename
@@ -235,7 +278,6 @@ func (m *Model) executeRename() {
 
 	newPath := filepath.Join(m.dir, newName)
 
-	// Check if destination already exists
 	if _, err := os.Stat(newPath); err == nil {
 		m.errMsg = fmt.Sprintf("File already exists: %s", newName)
 		return
@@ -246,7 +288,6 @@ func (m *Model) executeRename() {
 		return
 	}
 
-	// Save to history for undo
 	m.history = append(m.history, RenameAction{
 		OldPath: f.Path,
 		NewPath: newPath,
@@ -276,30 +317,71 @@ func (m *Model) undoLast() {
 	m.loadFiles()
 }
 
+// hideImage tells überzug to remove the current image overlay
+func (m Model) hideImage() Model {
+	m.previewImgPath = ""
+	if m.ueberzug != nil {
+		m.ueberzug.Hide()
+	}
+	return m
+}
+
+// showImage tells überzug to display an image in the preview area.
+// The coordinates are computed from the right panel position.
+func (m Model) showImage(imagePath string) Model {
+	m.previewImgPath = imagePath
+	if m.ueberzug == nil || !m.ueberzug.IsAvailable() {
+		return m
+	}
+
+	// Compute the preview area coordinates:
+	// The right panel starts at x = leftPanelWidth + 3 (border + gap)
+	// Image should start below the text info, roughly at y = infoLines + 3
+	leftWidth := m.width*2/5 - 2
+	if leftWidth < 20 {
+		leftWidth = 20
+	}
+
+	// Right panel x position (after left panel + border + space)
+	imgX := leftWidth + 4
+	// Start image below the metadata text (header + separator + ~8 info lines)
+	imgY := 12
+	// Image dimensions in cells
+	imgW := m.width - imgX - 2
+	imgH := m.height - imgY - 4
+
+	if imgW < 5 || imgH < 3 {
+		return m
+	}
+
+	m.ueberzug.Show(imagePath, imgX, imgY, imgW, imgH)
+	return m
+}
+
 // updatePreview fetches preview info for the current file
-func (m *Model) updatePreview() tea.Cmd {
+func (m Model) updatePreview() (Model, tea.Cmd) {
 	f := m.currentFile()
 	if f == nil {
+		m = m.hideImage()
 		m.previewInfo = ""
-		m.previewThumb = ""
 		m.previewFile = ""
-		return nil
+		return m, nil
 	}
 
 	// Don't re-fetch if already cached
 	if f.Path == m.previewFile {
-		return nil
+		return m, nil
 	}
 
+	// Clear old image before showing new one
+	m = m.hideImage()
 	m.previewFile = f.Path
-	m.previewThumb = ""
 
 	if f.IsDir {
-		// List directory contents as preview
 		entries, err := os.ReadDir(f.Path)
 		if err != nil {
 			m.previewInfo = "Cannot read directory"
-			return nil
+			return m, nil
 		}
 		var lines []string
 		lines = append(lines, fmt.Sprintf("📁 %s/ (%d items)", f.Name, len(entries)))
@@ -312,16 +394,14 @@ func (m *Model) updatePreview() tea.Cmd {
 			prefix := "  "
 			if e.IsDir() {
 				prefix = "📁"
-			} else {
-				prefix = "  "
 			}
 			lines = append(lines, fmt.Sprintf("%s %s", prefix, e.Name()))
 		}
 		m.previewInfo = strings.Join(lines, "\n")
-		return nil
+		return m, nil
 	}
 
-	// File preview info
+	// Build text info
 	var lines []string
 	lines = append(lines, fmt.Sprintf("📄 %s", f.Name))
 	lines = append(lines, fmt.Sprintf("   Size: %s", formatSize(f.Size)))
@@ -346,16 +426,15 @@ func (m *Model) updatePreview() tea.Cmd {
 
 	m.previewInfo = strings.Join(lines, "\n")
 
-	// For video files, try to get ffprobe info and thumbnail
+	// For video files: get ffprobe info + extract thumbnail async
 	if preview.IsVideo(f.Name) {
 		info, err := preview.GetVideoInfo(f.Path)
 		if err == nil && info != "" {
 			m.previewInfo += "\n\n" + info
 		}
 
-		// Return a command that extracts thumbnail asynchronously
 		path := f.Path
-		return func() tea.Msg {
+		return m, func() tea.Msg {
 			thumbPath, err := preview.ExtractThumbnail(path)
 			if err != nil {
 				return thumbnailMsg{err: err}
@@ -364,14 +443,19 @@ func (m *Model) updatePreview() tea.Cmd {
 		}
 	}
 
-	// For image files, display directly
+	// For image files: display directly via überzug
 	if preview.IsImage(f.Name) {
-		return func() tea.Msg {
-			return thumbnailMsg{path: f.Path, forFile: f.Path}
+		// Use absolute path for überzug
+		absPath, err := filepath.Abs(f.Path)
+		if err == nil {
+			m = m.showImage(absPath)
+		} else {
+			m = m.showImage(f.Path)
 		}
+		return m, nil
 	}
 
-	return nil
+	return m, nil
 }
 
 type thumbnailMsg struct {
@@ -398,7 +482,7 @@ func formatSize(bytes int64) string {
 	}
 }
 
-// Styles
+// Styles — One Dark theme
 var (
 	titleStyle = lipgloss.NewStyle().
 			Bold(true).

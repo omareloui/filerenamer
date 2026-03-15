@@ -3,10 +3,10 @@
 BINARY=filerenamer
 
 build:
-	go build -o $(BINARY) .
+	go build -o build/$(BINARY) .
 
 run: build
-	./$(BINARY) $(ARGS)
+	./build/$(BINARY) $(ARGS)
 
 install:
 	go install .
@@ -15,5 +15,5 @@ test:
 	go test ./...
 
 clean:
-	rm -f $(BINARY)
+	rm -f build/$(BINARY)
 	rm -f /tmp/filerenamer_thumb.png

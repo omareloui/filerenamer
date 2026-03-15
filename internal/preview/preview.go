@@ -1,12 +1,14 @@
 package preview
 
 import (
-	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Supported video extensions
@@ -53,10 +55,9 @@ func FileType(filename string) string {
 	}
 }
 
-// ExtractThumbnail uses ffmpeg to extract a thumbnail from a video file
-// Returns the path to the generated thumbnail
+// ExtractThumbnail uses ffmpeg to extract a thumbnail from a video file.
+// Returns the path to the generated thumbnail.
 func ExtractThumbnail(videoPath string) (string, error) {
-	// Check ffmpeg is available
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return "", fmt.Errorf("ffmpeg not found in PATH: %w", err)
 	}
@@ -64,31 +65,33 @@ func ExtractThumbnail(videoPath string) (string, error) {
 	tmpDir := os.TempDir()
 	thumbPath := filepath.Join(tmpDir, "filerenamer_thumb.png")
 
-	// Remove old thumbnail if it exists
 	os.Remove(thumbPath)
 
-	// Extract a frame at 10% of the video duration for a representative thumbnail
-	// Using -ss 00:00:05 as a reasonable default (5 seconds in)
+	// Try seeking to 5 seconds in for a representative frame
 	cmd := exec.Command("ffmpeg",
-		"-y",                // overwrite output
-		"-ss", "00:00:05",   // seek to 5 seconds
-		"-i", videoPath,     // input
-		"-vframes", "1",     // extract 1 frame
-		"-vf", "scale=400:-1", // scale to 400px width, maintain aspect ratio
-		"-q:v", "2",         // good quality
+		"-y",
+		"-ss", "00:00:05",
+		"-i", videoPath,
+		"-vframes", "1",
+		"-vf", "scale=600:-1",
+		"-q:v", "2",
 		thumbPath,
 	)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
 
 	if err := cmd.Run(); err != nil {
-		// If seeking to 5s fails (short video), try frame 0
+		// Fallback: extract the very first frame
 		cmd = exec.Command("ffmpeg",
 			"-y",
 			"-i", videoPath,
 			"-vframes", "1",
-			"-vf", "scale=400:-1",
+			"-vf", "scale=600:-1",
 			"-q:v", "2",
 			thumbPath,
 		)
+		cmd.Stdout = nil
+		cmd.Stderr = nil
 		if err := cmd.Run(); err != nil {
 			return "", fmt.Errorf("ffmpeg failed: %w", err)
 		}
@@ -155,7 +158,11 @@ func parseFFProbeOutput(output string) string {
 		info = append(info, fmt.Sprintf("Resolution: %sx%s", width, height))
 	}
 	if duration != "" {
-		info = append(info, fmt.Sprintf("Duration: %ss", duration))
+		if dur, err := parseDuration(duration); err == nil {
+			info = append(info, fmt.Sprintf("Duration: %s", dur))
+		} else {
+			info = append(info, fmt.Sprintf("Duration: %ss", duration))
+		}
 	}
 	if size != "" {
 		info = append(info, fmt.Sprintf("Size: %s bytes", size))
@@ -170,58 +177,163 @@ func parseFFProbeOutput(output string) string {
 	return strings.Join(info, "\n")
 }
 
-// KittyImageProtocol returns the escape sequence for displaying an image
-// in Kitty terminal using the graphics protocol.
-// cols and rows control the display size in terminal cells.
-func KittyImageProtocol(imagePath string, cols, rows int) (string, error) {
-	data, err := os.ReadFile(imagePath)
-	if err != nil {
+func parseDuration(s string) (string, error) {
+	var secs float64
+	if _, err := fmt.Sscanf(s, "%f", &secs); err != nil {
 		return "", err
 	}
+	hours := int(secs) / 3600
+	mins := (int(secs) % 3600) / 60
+	sec := int(secs) % 60
+	if hours > 0 {
+		return fmt.Sprintf("%dh%02dm%02ds", hours, mins, sec), nil
+	}
+	return fmt.Sprintf("%dm%02ds", mins, sec), nil
+}
 
-	encoded := base64.StdEncoding.EncodeToString(data)
+// ---------------------------------------------------------------------------
+// Überzug++ integration
+// ---------------------------------------------------------------------------
+//
+// Überzug++ runs as a persistent subprocess (`ueberzugpp layer --parser json`)
+// and accepts JSON commands on stdin to add/remove image layers.
+//
+// This works inside Zellij, tmux, and plain terminals — unlike the Kitty
+// graphics protocol which breaks in multiplexers.
 
-	// Kitty graphics protocol:
-	// \033_G - start graphics command
-	// a=T    - action: transmit and display
-	// f=100  - format: PNG
-	// t=d    - transmission: direct (data follows)
-	// c=cols - display columns
-	// r=rows - display rows
-	// q=2    - quiet mode (suppress responses)
-	//
-	// For large data, we chunk the base64 in 4096 byte pieces
-	var sb strings.Builder
-	chunkSize := 4096
+const layerID = "filerenamer_preview"
 
-	for i := 0; i < len(encoded); i += chunkSize {
-		end := i + chunkSize
-		if end > len(encoded) {
-			end = len(encoded)
-		}
-		chunk := encoded[i:end]
+// UeberzugLayer wraps the ueberzugpp subprocess
+type UeberzugLayer struct {
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	mu    sync.Mutex
+	alive bool
+}
 
-		if i == 0 {
-			// First chunk: include all parameters
-			more := 1
-			if end >= len(encoded) {
-				more = 0
-			}
-			sb.WriteString(fmt.Sprintf("\033_Ga=T,f=100,t=d,c=%d,r=%d,q=2,m=%d;%s\033\\",
-				cols, rows, more, chunk))
-		} else if end >= len(encoded) {
-			// Last chunk
-			sb.WriteString(fmt.Sprintf("\033_Gm=0;%s\033\\", chunk))
-		} else {
-			// Middle chunk
-			sb.WriteString(fmt.Sprintf("\033_Gm=1;%s\033\\", chunk))
+// ueberzugAddCmd is the JSON payload to display an image
+type ueberzugAddCmd struct {
+	Action     string `json:"action"`
+	Identifier string `json:"identifier"`
+	X          int    `json:"x"`
+	Y          int    `json:"y"`
+	Width      int    `json:"max_width"`
+	Height     int    `json:"max_height"`
+	Path       string `json:"path"`
+}
+
+// ueberzugRemoveCmd is the JSON payload to remove an image
+type ueberzugRemoveCmd struct {
+	Action     string `json:"action"`
+	Identifier string `json:"identifier"`
+}
+
+// NewUeberzugLayer starts the ueberzugpp subprocess.
+// Returns nil (no error) if ueberzugpp is not found — preview will
+// gracefully degrade to text-only.
+func NewUeberzugLayer() *UeberzugLayer {
+	binPath, err := exec.LookPath("ueberzugpp")
+	if err != nil {
+		// Try the common alternate name
+		binPath, err = exec.LookPath("ueberzug")
+		if err != nil {
+			return nil
 		}
 	}
 
-	return sb.String(), nil
+	cmd := exec.Command(binPath, "layer", "--silent", "--parser", "json")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil
+	}
+
+	// Discard stdout/stderr so they don't leak into the TUI
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+
+	return &UeberzugLayer{
+		cmd:   cmd,
+		stdin: stdin,
+		alive: true,
+	}
 }
 
-// ClearKittyImage sends the escape sequence to clear images at cursor position
-func ClearKittyImage() string {
-	return "\033_Ga=d,d=A,q=2\033\\"
+// Show displays an image at the given terminal cell coordinates.
+// x, y are column and row (0-indexed from top-left of the terminal).
+// w, h are the maximum width/height in terminal cells.
+func (u *UeberzugLayer) Show(imagePath string, x, y, w, h int) {
+	if u == nil || !u.alive {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	payload := ueberzugAddCmd{
+		Action:     "add",
+		Identifier: layerID,
+		X:          x,
+		Y:          y,
+		Width:      w,
+		Height:     h,
+		Path:       imagePath,
+	}
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+
+	if _, err := u.stdin.Write(data); err != nil {
+		u.alive = false
+	}
+}
+
+// Hide removes the currently displayed image
+func (u *UeberzugLayer) Hide() {
+	if u == nil || !u.alive {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	payload := ueberzugRemoveCmd{
+		Action:     "remove",
+		Identifier: layerID,
+	}
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+
+	if _, err := u.stdin.Write(data); err != nil {
+		u.alive = false
+	}
+}
+
+// Close shuts down the ueberzugpp subprocess
+func (u *UeberzugLayer) Close() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if !u.alive {
+		return
+	}
+	u.alive = false
+	u.stdin.Close()
+	u.cmd.Wait()
+}
+
+// IsAvailable returns true if the layer subprocess is running
+func (u *UeberzugLayer) IsAvailable() bool {
+	return u != nil && u.alive
 }

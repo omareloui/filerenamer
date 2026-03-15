@@ -22,7 +22,7 @@ func (m Model) View() string {
 	switch m.mode {
 	case ModeBrowse:
 		return m.viewBrowse()
-	case ModePrefix, ModeCustomPrefix:
+	case ModePrefix:
 		return m.viewPrefix()
 	case ModeCreator, ModeTitle, ModeYear, ModeResolution:
 		return m.viewRenameForm()
@@ -63,14 +63,12 @@ func (m Model) viewBrowse() string {
 		f := m.files[i]
 		name := f.Name
 
-		// Truncate long names
 		maxNameLen := leftWidth - 6
 		if maxNameLen < 10 {
 			maxNameLen = 10
 		}
 		displayName := truncate(name, maxNameLen)
 
-		// Selection marker for batch ops
 		marker := "  "
 		if f.Selected {
 			marker = batchMarkerStyle.Render("● ")
@@ -79,7 +77,6 @@ func (m Model) viewBrowse() string {
 		var line string
 		if i == m.cursor {
 			line = cursorStyle.Render(fmt.Sprintf(" %s%s ", marker, displayName))
-			// Pad to full width
 			padLen := leftWidth - lipgloss.Width(line)
 			if padLen > 0 {
 				line += cursorStyle.Render(strings.Repeat(" ", padLen))
@@ -97,12 +94,10 @@ func (m Model) viewBrowse() string {
 		leftLines = append(leftLines, line)
 	}
 
-	// Pad remaining lines
 	for len(leftLines) < contentHeight {
 		leftLines = append(leftLines, "")
 	}
 
-	// Scrollbar indicator
 	if len(m.files) > m.maxVisible {
 		scrollInfo := dimStyle.Render(fmt.Sprintf(" %d/%d", m.cursor+1, len(m.files)))
 		if len(leftLines) > 0 {
@@ -127,10 +122,16 @@ func (m Model) viewBrowse() string {
 		rightLines = append(rightLines, dimStyle.Render("  Select a file to preview"))
 	}
 
-	// If we have a kitty thumbnail, add a marker
-	if m.previewThumb != "" {
+	// Show image status — the actual image is rendered by überzug as an overlay
+	if m.previewImgPath != "" {
 		rightLines = append(rightLines, "")
-		rightLines = append(rightLines, dimStyle.Render("  [Thumbnail displayed via Kitty protocol]"))
+		if m.ueberzug != nil && m.ueberzug.IsAvailable() {
+			// Überzug is displaying the image as an overlay on top of this area.
+			// Leave blank lines so the image has space to show through.
+			// The image occupies the lower portion of the right panel.
+		} else {
+			rightLines = append(rightLines, dimStyle.Render("  ⚠ Install ueberzugpp for image preview"))
+		}
 	}
 
 	for len(rightLines) < contentHeight {
@@ -156,13 +157,7 @@ func (m Model) viewBrowse() string {
 		" j/k:navigate  enter/l:open  h:back  r:rename  space:select  u:undo  R:refresh  q:quit",
 	)
 
-	// Kitty image output (if any)
-	kittyOutput := ""
-	if m.previewThumb != "" {
-		kittyOutput = m.previewThumb
-	}
-
-	return body + "\n" + statusLine + "\n" + help + kittyOutput
+	return body + "\n" + statusLine + "\n" + help
 }
 
 // --- Prefix Selection View ---
@@ -183,40 +178,45 @@ func (m Model) viewPrefix() string {
 	lines = append(lines, "")
 	lines = append(lines, dimStyle.Render(fmt.Sprintf("  File: %s", truncate(fileName, width-10))))
 	lines = append(lines, "")
+	lines = append(lines, formLabelStyle.Render("  Search:"))
+	lines = append(lines, "  "+m.prefixSearchInput.View())
+	lines = append(lines, "")
 
-	if m.mode == ModeCustomPrefix {
-		lines = append(lines, formLabelStyle.Render("  Custom Prefix:"))
-		lines = append(lines, "  "+m.customPrefixInput.View())
-		lines = append(lines, "")
-		lines = append(lines, helpStyle.Render("  enter:confirm  esc:back"))
-	} else {
-		prefixes := m.cfg.Prefixes
-		maxVisible := height - 10
-		if maxVisible < 5 {
-			maxVisible = 5
+	filtered := m.filteredPrefixes()
+	maxVisible := height - 12
+	if maxVisible < 3 {
+		maxVisible = 3
+	}
+
+	if len(filtered) == 0 {
+		query := m.prefixSearchInput.Value()
+		if query != "" {
+			lines = append(lines, dimStyle.Render(fmt.Sprintf("  No match — press enter to use %q as custom", query)))
+		} else {
+			lines = append(lines, dimStyle.Render("  No prefixes configured"))
 		}
-
+	} else {
 		visibleEnd := m.prefixScroll + maxVisible
-		if visibleEnd > len(prefixes) {
-			visibleEnd = len(prefixes)
+		if visibleEnd > len(filtered) {
+			visibleEnd = len(filtered)
 		}
 
 		for i := m.prefixScroll; i < visibleEnd; i++ {
-			p := prefixes[i]
+			p := filtered[i]
 			if i == m.prefixIdx {
-				lines = append(lines, "  "+prefixHighlight.Render(fmt.Sprintf(" [%s] ", p)))
+				lines = append(lines, "  "+prefixHighlight.Render(fmt.Sprintf(" %s ", p)))
 			} else {
-				lines = append(lines, "  "+prefixNormal.Render(fmt.Sprintf("  [%s]  ", p)))
+				lines = append(lines, "  "+prefixNormal.Render(fmt.Sprintf("  %s  ", p)))
 			}
 		}
 
-		if len(prefixes) > maxVisible {
-			lines = append(lines, dimStyle.Render(fmt.Sprintf("  %d/%d", m.prefixIdx+1, len(prefixes))))
+		if len(filtered) > maxVisible {
+			lines = append(lines, dimStyle.Render(fmt.Sprintf("  %d/%d", m.prefixIdx+1, len(filtered))))
 		}
-
-		lines = append(lines, "")
-		lines = append(lines, helpStyle.Render("  j/k:navigate  enter:select  n:skip  c:custom  esc:cancel"))
 	}
+
+	lines = append(lines, "")
+	lines = append(lines, helpStyle.Render("  ↑/↓:navigate  enter:select  tab:skip  esc:cancel"))
 
 	content := strings.Join(lines, "\n")
 	return activePanelStyle.Width(width).Height(height).Render(content)
@@ -240,7 +240,6 @@ func (m Model) viewRenameForm() string {
 	lines = append(lines, dimStyle.Render(fmt.Sprintf("  Original: %s", truncate(f.Name, width-14))))
 	lines = append(lines, "")
 
-	// Show each field with active indicator
 	fields := []struct {
 		label string
 		mode  Mode
@@ -263,7 +262,6 @@ func (m Model) viewRenameForm() string {
 		label := formLabelStyle.Render(field.label + ":")
 
 		if field.mode == ModePrefix {
-			// Prefix is already selected, just display it
 			val := field.value
 			if val == "" {
 				val = dimStyle.Render("(none)")
@@ -272,11 +270,9 @@ func (m Model) viewRenameForm() string {
 			}
 			lines = append(lines, fmt.Sprintf("  %s%s %s", indicator, label, val))
 		} else if field.mode == m.mode {
-			// Active text input
 			lines = append(lines, fmt.Sprintf("  %s%s", indicator, label))
 			lines = append(lines, "    "+field.view)
 		} else {
-			// Inactive field, show current value
 			val := field.value
 			if val == "" {
 				val = dimStyle.Render("(empty)")
@@ -288,7 +284,6 @@ func (m Model) viewRenameForm() string {
 		lines = append(lines, "")
 	}
 
-	// Live preview of new name
 	lines = append(lines, dimStyle.Render("  "+strings.Repeat("─", width-6)))
 	newName := parser.BuildNewName(
 		m.selectedPrefix,
@@ -362,19 +357,4 @@ func truncate(s string, maxLen int) string {
 		return s[:maxLen]
 	}
 	return s[:maxLen-3] + "..."
-}
-
-// kittyImageForPreview wraps the kitty protocol with positioning
-func kittyImageForPreview(imagePath string, termWidth, termHeight int) (string, error) {
-	// Display in right half, leave some margin
-	cols := termWidth / 3
-	rows := termHeight / 3
-	if cols < 10 {
-		cols = 10
-	}
-	if rows < 5 {
-		rows = 5
-	}
-
-	return preview.KittyImageProtocol(imagePath, cols, rows)
 }

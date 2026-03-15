@@ -16,14 +16,12 @@ func main() {
 		dir = os.Args[1]
 	}
 
-	// Resolve to absolute path
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error resolving path: %v\n", err)
 		os.Exit(1)
 	}
 
-	// Verify directory exists
 	info, err := os.Stat(absDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -35,6 +33,7 @@ func main() {
 	}
 
 	model := tui.New(absDir)
+	defer model.Cleanup()
 
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 

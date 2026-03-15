@@ -11,25 +11,32 @@ import (
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		firstSize := m.width == 0
 		m.width = msg.Width
 		m.height = msg.Height
-		m.maxVisible = msg.Height - 6 // account for header, footer, borders
+		m.maxVisible = msg.Height - 6
 		if m.maxVisible < 5 {
 			m.maxVisible = 5
+		}
+		if firstSize {
+			// Trigger initial preview now that we have terminal dimensions
+			var cmd tea.Cmd
+			m, cmd = m.updatePreview()
+			return m, cmd
+		}
+		// Re-position the image overlay if one is being shown
+		if m.previewImgPath != "" {
+			m = m.showImage(m.previewImgPath)
 		}
 		return m, nil
 
 	case thumbnailMsg:
 		if msg.err == nil && msg.forFile == m.previewFile {
-			kittySeq, err := kittyImageForPreview(msg.path, m.width, m.height)
-			if err == nil {
-				m.previewThumb = kittySeq
-			}
+			m = m.showImage(msg.path)
 		}
 		return m, nil
 
 	case tea.KeyMsg:
-		// Clear transient messages on any keypress
 		m.errMsg = ""
 
 		switch m.mode {
@@ -37,8 +44,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateBrowse(msg)
 		case ModePrefix:
 			return m.updatePrefix(msg)
-		case ModeCustomPrefix:
-			return m.updateCustomPrefix(msg)
 		case ModeCreator:
 			return m.updateCreator(msg)
 		case ModeTitle:
@@ -61,31 +66,40 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c":
 		m.quitting = true
+		m = m.hideImage()
 		return m, tea.Quit
 
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
 			m.adjustScroll()
-			return m, m.updatePreview()
+			var cmd tea.Cmd
+			m, cmd = m.updatePreview()
+			return m, cmd
 		}
 
 	case "down", "j":
 		if m.cursor < len(m.files)-1 {
 			m.cursor++
 			m.adjustScroll()
-			return m, m.updatePreview()
+			var cmd tea.Cmd
+			m, cmd = m.updatePreview()
+			return m, cmd
 		}
 
 	case "home", "g":
 		m.cursor = 0
 		m.scroll = 0
-		return m, m.updatePreview()
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 
 	case "end", "G":
 		m.cursor = len(m.files) - 1
 		m.adjustScroll()
-		return m, m.updatePreview()
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 
 	case "pgup", "ctrl+u":
 		m.cursor -= m.maxVisible / 2
@@ -93,7 +107,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor = 0
 		}
 		m.adjustScroll()
-		return m, m.updatePreview()
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 
 	case "pgdown", "ctrl+d":
 		m.cursor += m.maxVisible / 2
@@ -101,32 +117,35 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor = len(m.files) - 1
 		}
 		m.adjustScroll()
-		return m, m.updatePreview()
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 
 	case "enter", "l":
 		f := m.currentFile()
 		if f != nil && f.IsDir {
 			m.dir = f.Path
 			m.loadFiles()
-			return m, m.updatePreview()
+			var cmd tea.Cmd
+			m, cmd = m.updatePreview()
+			return m, cmd
 		}
-		// On a file: start rename
 		if f != nil && !f.IsDir {
 			m.startRename()
 			return m, nil
 		}
 
 	case "h", "backspace":
-		// Go to parent directory
 		parent := filepath.Dir(m.dir)
 		if parent != m.dir {
 			m.dir = parent
 			m.loadFiles()
-			return m, m.updatePreview()
+			var cmd tea.Cmd
+			m, cmd = m.updatePreview()
+			return m, cmd
 		}
 
 	case "r":
-		// Start rename
 		f := m.currentFile()
 		if f != nil && !f.IsDir {
 			m.startRename()
@@ -138,23 +157,24 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "space":
-		// Toggle selection for batch operations
 		f := m.currentFile()
 		if f != nil && !f.IsDir {
 			m.files[m.cursor].Selected = !m.files[m.cursor].Selected
-			// Move cursor down after toggle
 			if m.cursor < len(m.files)-1 {
 				m.cursor++
 				m.adjustScroll()
 			}
-			return m, m.updatePreview()
+			var cmd tea.Cmd
+			m, cmd = m.updatePreview()
+			return m, cmd
 		}
 
 	case "R":
-		// Refresh file list
 		m.loadFiles()
 		m.statusMsg = "Refreshed"
-		return m, m.updatePreview()
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 	}
 
 	return m, nil
@@ -172,80 +192,81 @@ func (m *Model) adjustScroll() {
 // --- Prefix Selection Mode ---
 
 func (m Model) updatePrefix(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	prefixes := m.cfg.Prefixes
-	maxPrefixVisible := m.maxVisible - 4
+	maxPrefixVisible := m.maxVisible - 7
 
 	switch msg.String() {
 	case "esc":
+		if m.prefixSearchInput.Value() != "" {
+			// First Esc clears the search
+			m.prefixSearchInput.SetValue("")
+			m.prefixIdx = 0
+			m.prefixScroll = 0
+			return m, nil
+		}
 		m.mode = ModeBrowse
 		m.statusMsg = "Rename cancelled"
-		return m, nil
+		m.prefixSearchInput.Blur()
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 
-	case "up", "k":
+	case "enter":
+		filtered := m.filteredPrefixes()
+		if len(filtered) > 0 && m.prefixIdx < len(filtered) {
+			m.selectedPrefix = filtered[m.prefixIdx]
+		} else {
+			// Use the raw query as a custom prefix
+			val := m.prefixSearchInput.Value()
+			if val != "" {
+				m.selectedPrefix = val
+				m.cfg.Prefixes = append(m.cfg.Prefixes, val)
+				m.cfg.Save()
+			} else {
+				m.selectedPrefix = ""
+			}
+		}
+		m.prefixSearchInput.Blur()
+		m.mode = ModeCreator
+		m.creatorInput.Focus()
+		return m, textinput.Blink
+
+	case "ctrl+n", "tab":
+		// Skip prefix
+		m.selectedPrefix = ""
+		m.prefixSearchInput.Blur()
+		m.mode = ModeCreator
+		m.creatorInput.Focus()
+		return m, textinput.Blink
+
+	case "up":
 		if m.prefixIdx > 0 {
 			m.prefixIdx--
 			if m.prefixIdx < m.prefixScroll {
 				m.prefixScroll = m.prefixIdx
 			}
 		}
+		return m, nil
 
-	case "down", "j":
-		if m.prefixIdx < len(prefixes)-1 {
+	case "down":
+		filtered := m.filteredPrefixes()
+		if m.prefixIdx < len(filtered)-1 {
 			m.prefixIdx++
 			if m.prefixIdx >= m.prefixScroll+maxPrefixVisible {
 				m.prefixScroll = m.prefixIdx - maxPrefixVisible + 1
 			}
 		}
-
-	case "enter":
-		if m.prefixIdx >= 0 && m.prefixIdx < len(prefixes) {
-			m.selectedPrefix = prefixes[m.prefixIdx]
-		}
-		m.mode = ModeCreator
-		m.creatorInput.Focus()
-		return m, textinput.Blink
-
-	case "n":
-		// No prefix / skip
-		m.selectedPrefix = ""
-		m.mode = ModeCreator
-		m.creatorInput.Focus()
-		return m, textinput.Blink
-
-	case "c":
-		// Custom prefix
-		m.mode = ModeCustomPrefix
-		m.customPrefixInput.SetValue("")
-		m.customPrefixInput.Focus()
-		return m, textinput.Blink
-	}
-
-	return m, nil
-}
-
-// --- Custom Prefix Mode ---
-
-func (m Model) updateCustomPrefix(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc":
-		m.mode = ModePrefix
 		return m, nil
-
-	case "enter":
-		val := m.customPrefixInput.Value()
-		if val != "" {
-			m.selectedPrefix = val
-			// Also add to config for future use
-			m.cfg.Prefixes = append(m.cfg.Prefixes, val)
-			m.cfg.Save()
-		}
-		m.mode = ModeCreator
-		m.creatorInput.Focus()
-		return m, textinput.Blink
 	}
 
+	// All other keys go to the search input
+	prevQuery := m.prefixSearchInput.Value()
 	var cmd tea.Cmd
-	m.customPrefixInput, cmd = m.customPrefixInput.Update(msg)
+	m.prefixSearchInput, cmd = m.prefixSearchInput.Update(msg)
+	if m.prefixSearchInput.Value() != prevQuery {
+		// Query changed — reset selection to top of filtered list
+		m.prefixIdx = 0
+		m.prefixScroll = 0
+	}
 	return m, cmd
 }
 
@@ -258,14 +279,7 @@ func (m Model) updateCreator(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.creatorInput.Blur()
 		return m, nil
 
-	case "enter":
-		m.creatorInput.Blur()
-		m.mode = ModeTitle
-		m.titleInput.Focus()
-		return m, textinput.Blink
-
-	case "tab":
-		// Skip to next field
+	case "enter", "tab":
 		m.creatorInput.Blur()
 		m.mode = ModeTitle
 		m.titleInput.Focus()
@@ -348,15 +362,18 @@ func (m Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "enter":
 		m.executeRename()
-		return m, m.updatePreview()
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 
 	case "n", "esc":
 		m.mode = ModeBrowse
 		m.statusMsg = "Rename cancelled"
-		return m, nil
+		var cmd tea.Cmd
+		m, cmd = m.updatePreview()
+		return m, cmd
 
 	case "e":
-		// Go back to edit
 		m.mode = ModePrefix
 		return m, nil
 	}
